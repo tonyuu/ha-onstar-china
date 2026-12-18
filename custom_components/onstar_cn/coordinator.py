@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from homeassistant.config_entries import ConfigEntry, ConfigEntryAuthFailed
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -64,6 +65,13 @@ class OnStarCoordinator(DataUpdateCoordinator):
         self._auto_refresh_cancel = None
         self._auto_refresh_running = False
         self._last_auto_refresh = None
+        self._snapshot_store = (
+            Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.snapshot")
+            if entry is not None
+            else None
+        )
+        self._snapshot_loaded = False
+        self._adopted_snapshot: datetime | None = None
 
     async def _async_update_data(self) -> dict:
         try:
@@ -85,17 +93,17 @@ class OnStarCoordinator(DataUpdateCoordinator):
             ) from err
         self._failures = 0
         self.update_interval = timedelta(seconds=UPDATE_INTERVAL)
-        result = self.prefer_recent(data)
+        result = await self.async_prefer_recent(data)
         # 行程属于「附加数据」，失败不应该拖垮整个车况轮询
         await self._async_update_trail(result)
         return result
 
     def prefer_recent(self, data):
         previous = getattr(self, "data", None)
-        old = snapshot_time(previous)
+        old = snapshot_time(previous) or getattr(self, "_adopted_snapshot", None)
         new = snapshot_time(data)
         if old and (not new or new < old):
-            return previous
+            return previous if previous is not None else data
         return data
 
     async def _async_update_trail(self, data: dict) -> None:
@@ -191,7 +199,7 @@ class OnStarCoordinator(DataUpdateCoordinator):
             parsed = OnStarApi.parse_diagnostics(res)
             fields = {k: v for k, v in parsed.items() if k != "_meta"}
             if fields:
-                recent = self.prefer_recent(parsed)
+                recent = await self.async_prefer_recent(parsed)
                 if recent is parsed:
                     # 只更新车况字段，保留行程等附加数据
                     self.async_set_updated_data({**(self.data or {}), **parsed})
@@ -237,3 +245,46 @@ class OnStarCoordinator(DataUpdateCoordinator):
         data["_tracks"] = {k: v for k, v in self._track_cache.items() if v}
         self.async_set_updated_data(data)
         return points
+
+    async def async_prefer_recent(self, data: dict) -> dict:
+        """prefer_recent()，并把已采用的最新车况时间持久化，重启后也不倒退。"""
+        await self._async_load_adopted_snapshot()
+        result = self.prefer_recent(data)
+        if result is not data:
+            return result
+        stamp = snapshot_time(data)
+        adopted = getattr(self, "_adopted_snapshot", None)
+        if stamp is not None and (adopted is None or stamp >= adopted):
+            await self._async_save_adopted_snapshot(stamp)
+        return data
+
+    async def _async_load_adopted_snapshot(self) -> None:
+        if getattr(self, "_snapshot_loaded", False):
+            return
+        self._snapshot_loaded = True
+        store = getattr(self, "_snapshot_store", None)
+        if store is None:
+            return
+        try:
+            stored = await store.async_load()
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("读取车况快照时间失败: %s", err)
+            return
+        raw = (stored or {}).get("updated")
+        if not isinstance(raw, str):
+            return
+        try:
+            self._adopted_snapshot = datetime.fromisoformat(raw)
+        except ValueError:
+            pass
+
+    async def _async_save_adopted_snapshot(self, stamp: datetime) -> None:
+        if getattr(self, "_adopted_snapshot", None) == stamp:
+            return
+        self._adopted_snapshot = stamp
+        store = getattr(self, "_snapshot_store", None)
+        if store is not None:
+            try:
+                await store.async_save({"updated": stamp.isoformat()})
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("保存车况快照时间失败: %s", err)

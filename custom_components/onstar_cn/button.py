@@ -141,7 +141,7 @@ class OnStarButton(ButtonEntity):
         parsed = OnStarApi.parse_diagnostics(res)
         has_data = any(k for k in parsed if k != "_meta")
         if has_data and self._coordinator is not None:
-            recent = self._coordinator.prefer_recent(parsed)
+            recent = await self._coordinator.async_prefer_recent(parsed)
             if recent is parsed:
                 # 只更新车况字段，保留行程等附加数据
                 self._coordinator.async_set_updated_data(
